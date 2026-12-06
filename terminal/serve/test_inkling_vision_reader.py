@@ -77,6 +77,18 @@ class EngineArgs(unittest.TestCase):
         got = run_args(cfg(extra=["--vision-reader", "gpu"]), None)
         self.assertNotIn("--vision-reader", got)
 
+    def test_binary_flag_fallback_when_info_omits_vision_reader(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with_flag = Path(td) / "with_flag.exe"
+            with_flag.write_bytes(b"strata-inkling --vision-reader auto|gpu|cpu")
+            got = run_args(cfg(extra=["--vision-reader", "cpu"]), OLD, exe=str(with_flag))
+            self.assertEqual(got[got.index("--vision-reader") + 1], "cpu")
+            without_flag = Path(td) / "without_flag.exe"
+            without_flag.write_bytes(b"strata-inkling legacy")
+            got = run_args(cfg(extra=["--vision-reader", "cpu"]), OLD, exe=str(without_flag))
+            self.assertNotIn("--vision-reader", got)
+
     def test_the_flag_goes_with_the_vision_file_or_not_at_all(self):
         got = run_args(cfg(extra=["--vision-reader", "cpu"]), {**NEW, "images": "0"})        # an engine that reads no images: no --vision, no reader flag
         self.assertNotIn("--vision", got)

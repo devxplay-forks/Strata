@@ -322,7 +322,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         del args[at:at + 2]
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
-    args = fit_vision_reader(args, cfg, info, announce)
+    args = fit_vision_reader(args, cfg, info, announce, exe=exe)
     args = slot_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
     return args
@@ -424,14 +424,20 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
     return VR.inkling_reader(None, gib), gib
 
 
-def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True) -> list:
-    """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1), dropped for one that does not (it refuses an option it does not know).
+def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True, exe: str | None = None) -> list:
+    """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1, or `exe` has `--vision-reader`), dropped for one that does not (it refuses an option it does not know).
     A run config with `--vision` and no reader flag (written before the rule, or by the app's Pictures step) gets the reader this machine's rule gives, when the
     card can be read, so the server (picture size cap and silence allowance) and the engine agree; the person's own flag, in args or user_args, always stays."""
     from strata_control import vision_reader as VR
     if "--vision" not in args:
         return VR.set_reader_arg(args, None)
     knows = (info or {}).get("vision_reader") == "1"
+    if not knows and exe:
+        try:
+            with open(str(exe), "rb") as f:
+                knows = b"--vision-reader" in f.read()
+        except (OSError, TypeError):
+            knows = False
     have = VR.reader_arg(args)
     if have is not None and not knows:
         if announce:
