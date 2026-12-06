@@ -176,13 +176,34 @@ def split_config(cfg: dict) -> dict:
     return inner
 
 
+def _resolve_build(cfg: dict | None, args: list | None = None, exe: str | None = None) -> str | None:
+    """Resolve the Qwen4 build from model_name first, falling back to the model file path or GGUF default
+    so arbitrary custom `model_name` strings in user configs preserve vision/MTP/Loop capabilities."""
+    from strata_control import qwen4_family
+    cfg_d = cfg if isinstance(cfg, dict) else {}
+    arg_list = cfg_d.get("args") if args is None else args
+    model_path = qwen4_family.model_arg(arg_list) or qwen4_family.model_arg(cfg_d.get("args"))
+    build = (
+        qwen4_family.build_of_model_name(cfg_d.get("model_name"))
+        or qwen4_family.build_of_gguf_file(model_path)
+        or qwen4_family.build_of_file(model_path)
+    )
+    if build is None and is_qwen4(cfg_d) and not is_strata_q4_exe(exe or cfg_d.get("exe")):
+        combined = [str(x) for x in (arg_list or ())] + [str(x) for x in (cfg_d.get("args") or ())]
+        if str(model_path or "").lower().endswith(".gguf") or any(
+            x in ("--native-dense-gguf", "--ple-gguf", "--pack") for x in combined
+        ):
+            return qwen4_family.GGUF_BUILD
+    return build
+
+
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = _resolve_build(cfg, args, exe)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
@@ -230,12 +251,19 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            def _flag_val(seq, flag):
+                items = [str(x) for x in (seq or ())]
+                return items[items.index(flag) + 1] if flag in items[:-1] else None
+            gguf = qwen4_family.is_gguf_build(build)
+            explicit_min_p = _flag_val(args, "--spec-min-p") or _flag_val(cfg.get("user_args"), "--spec-min-p") or _flag_val(cfg.get("args"), "--spec-min-p")
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
-                                                 mac_gguf=bool(gguf) and be == "metal")
+            mtp_args = qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
+                                                    mac_gguf=bool(gguf) and be == "metal")
+            if explicit_min_p and "--spec-min-p" in mtp_args[:-1]:
+                mtp_args[mtp_args.index("--spec-min-p") + 1] = explicit_min_p
+            args += mtp_args
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
@@ -271,7 +299,7 @@ def is_strata_build(cfg: dict | None) -> bool:
     if not is_qwen4(cfg):
         return False
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    build = _resolve_build(cfg)
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 
@@ -287,7 +315,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    build = _resolve_build(cfg, args, exe) or qwen4_family.DEFAULT_BUILD
     wants_pictures = "--vision" in args
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
@@ -322,7 +350,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = _resolve_build(cfg, args, exe)
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)                # Loop is "coming" for this build and card: the flags never reach the engine
     else:
@@ -431,7 +459,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))
+    return bool(loop) and qwen4_family.loop_ready(_resolve_build(cfg), cfg.get("backend"))
 
 
 REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}
@@ -452,7 +480,7 @@ def engine_serves(cfg: dict, exe: str | None = None) -> bool:
     """THE readiness probe of the engine's server mode (`--serve`).  The GGUF build runs on the qwen4exp engine, which serves: True.  A .strata build runs on the standalone strata-q4-lite engine, which
     has no `--serve` yet: False, unless the table says it has (qwen4_family.STRATA_BUILD_FLAG_READY["serve"]) or the engine's own `--info` line says `serve=1`.  Never raises."""
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name((cfg or {}).get("model_name"))
+    build = _resolve_build(cfg, (cfg or {}).get("args"), exe)
     if build is None:                                       # an unknown model (a custom file): the generic start decides
         return True
     if qwen4_family.is_gguf_build(build) or not qwen4_family.uses_standalone_host(build, (cfg or {}).get("backend")):         # the GGUF build and every Mac build run on `strata`, which serves

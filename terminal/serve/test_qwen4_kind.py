@@ -100,6 +100,28 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args[args.index("--spec") + 1], "2")                   # a native pack needs --spec >= 2 even without the drafter
 
+    def test_the_gguf_build_preserves_an_explicit_spec_min_p_with_the_drafter(self):
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", F.MTP_SPEC_CONFIG_KEY: 4, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec-min-p", "0.35", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args[args.index("--spec") + 1], "4")
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.35")
+        self.assertEqual(args.count("--spec-min-p"), 1)
+
+    def test_custom_gguf_model_name_keeps_mtp_and_vision(self):
+        for name, native in (("qwen4-35b-a3b-ud-iq4_xs-half", "C:/m/trunk40-UD-IQ4_XS.gguf"),
+                             ("my-custom-qwen4", "C:/m/custom.gguf")):
+            cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": name})
+            cfg["args"] = ["--native", native, "--vision", "--spec", "2", "--max-context", "32768"]
+            with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+                args = server.engine_args(cfg, EXE, announce=False)
+            self.assertIn("--vision", args, name)
+            self.assertEqual(args[args.index("--mtp") + 1], str(self.mtp), name)
+            self.assertEqual(args[args.index("--spec") + 1], "3", name)
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5", name)
+            self.assertFalse(K.is_strata_build(cfg), name)
+
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
         with with_info({"arch": "x", "images": "1", "mtp": "0"}), mock.patch("builtins.print") as pr:
@@ -198,6 +220,14 @@ class Pictures(unittest.TestCase):
         with with_info(None):
             self.assertIn("--vision", server.engine_args(dict(GGUF), EXE, announce=False))
 
+
+    def test_custom_model_name_keeps_the_picture_reader(self):
+        for name, native in (("qwen4-35b-a3b-ud-iq4_xs-half", "C:/m/trunk40-UD-IQ4_XS.gguf"),
+                             ("my-custom-qwen4", "C:/m/custom.gguf")):
+            cfg = {**GGUF, "model_name": name, "args": ["--native", native, "--vision", "--max-context", "32768"]}
+            with with_info({"arch": "x", "images": "1", "vision": "cpu"}):
+                args = server.engine_args(cfg, EXE, announce=False)
+            self.assertIn("--vision", args, name)
     def test_info_lines_are_parsed(self):
         self.assertEqual(K.parse_info("junk\narch=qwen4 layers=40 images=1 mtp=1\n"), {"arch": "qwen4", "layers": "40", "images": "1", "mtp": "1"})
         self.assertEqual(K.parse_info("nothing here"), {})
@@ -441,6 +471,15 @@ class StrataServe(unittest.TestCase):
             self.assertTrue(K.loop_direct_default({**cfg, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))      # the GGUF build too: the server bypasses the Loop for thinking off (no engine flag)
             with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
                 self.assertFalse(K.loop_direct_default(cfg))
+
+    def test_custom_strata_model_name_keeps_loop_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {**self.CFG, "model_name": "my-compact-qwen4", F.LOOP_CONFIG_KEY: str(loop)}
+            args = K.strata_engine_args(cfg, None, announce=False)
+            self.assertEqual(args[-4:], ["--loop-adapter", str(loop), "--loop-passes", "2"])
+            self.assertTrue(K.loop_direct_default(cfg))
 
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}
